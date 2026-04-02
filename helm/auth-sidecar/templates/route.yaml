@@ -1,0 +1,31 @@
+{{/*
+route.yaml — OpenShift Route that terminates TLS at the edge and forwards
+plain HTTP to the auth sidecar port on the application Service.
+
+Prerequisites:
+  - The application Service must already expose {{ .Values.sidecarPort }}
+    (the sidecar patch adds this port to the pod; you must also add it to
+    the Service manually or via a Service patch).
+*/}}
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "auth-sidecar.fullname" . }}
+  labels:
+    {{- include "auth-sidecar.labels" . | nindent 4 }}
+  annotations:
+    # Increase timeout for long-lived AJAX requests common in .NET MVC apps.
+    haproxy.router.openshift.io/timeout: 120s
+    # Redirect plain HTTP requests to HTTPS.
+    haproxy.router.openshift.io/redirect-schemes: "https"
+spec:
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+  port:
+    targetPort: {{ .Values.sidecarPort }}
+  to:
+    kind: Service
+    name: {{ .Values.appName }}
+    weight: 100
+  wildcardPolicy: None

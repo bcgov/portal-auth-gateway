@@ -1,0 +1,40 @@
+apps:
+  - app_id: "myss-legacy"
+    name: "MySelfServe"
+    description: "Income assistance self-service portal"
+    integration_mode: "sidecar"
+    enabled: true
+    client_secret_hash: "$2b$10$VP.lJUgkbgDp7Kxsi4GsQeQahnm/QQS4eQ8TnSbm5GMKKZd862sEy"  # dev plaintext: dev-secret-myss
+    auth_methods:
+      - bceid-saml
+      - bcsc-oidc
+    redirect_uris:
+      - "http://localhost:64649/Auth/Login/"
+    logout_uris:
+      - "http://localhost:64649/Logoff.html"
+    tokens:
+      jwt_lifetime_seconds: 900
+      refresh_token_lifetime_seconds: 28800
+      issue_opaque_token: true
+    rate_limits:
+      introspect_per_minute: 2000
+    sidecar:
+      header_profile: "siteminder-compat"
+      cache_introspect_seconds: 30
+
+  - app_id: "test-app"
+    name: "Test Application"
+    description: "Integration test application"
+    integration_mode: "jwt-direct"
+    enabled: true
+    client_secret_hash: "$2b$10$PCMVLR3Owq9za105/DbPy.8AA2Lgza2Lp3CeFq4Tt.CUiJTVqJkf2"  # dev plaintext: dev-secret-test
+    auth_methods:
+      - bceid-saml
+    redirect_uris:
+      - "http://localhost:4200/callback"
+    logout_uris:
+      - "http://localhost:4200/"
+    tokens:
+      jwt_lifetime_seconds: 3600
+      refresh_token_lifetime_seconds: 86400
+      issue_opaque_token: false

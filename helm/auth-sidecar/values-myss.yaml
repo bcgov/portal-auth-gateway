@@ -1,0 +1,43 @@
+# MySelfServe-specific overrides for the auth-sidecar Helm chart.
+# Apply with: helm upgrade --install myss-auth-sidecar ./helm/auth-sidecar \
+#               -f helm/auth-sidecar/values-myss.yaml -n myss
+
+appId: myss-legacy
+appName: myss
+
+authGatewayUrl: https://auth-gateway.apps.gold.devops.gov.bc.ca
+
+backendPort: 8080
+sidecarPort: 8443
+
+# Only the /Auth/ prefix requires SiteMinder-style authentication.
+# Everything else is publicly reachable (registration, static pages, etc.)
+protectedPaths:
+  - /Auth/
+
+# Public paths served by the .NET backend without authentication.
+# These are informational — the sidecar's catch-all location handles them.
+publicPaths:
+  - /Home
+  - /Registration
+  - /GetStarted
+  - /Offline
+  - /BusPass
+  - /AOLogin
+  - /Apply
+  - /AODynamicForm
+  - /Error
+  - /AOSessionTimeout
+  - /AOSignout
+  - /Terms
+  - /EligibilityEstimator
+  - /PIN
+  - /HowToApply
+  - /PageNotFound
+
+# Inject SiteMinder-compatible headers so the .NET app requires no code changes.
+headerProfile: siteminder-compat
+
+introspectCacheTTL: 30
+
+clientCredentialsSecret: myss-auth-gateway-credentials

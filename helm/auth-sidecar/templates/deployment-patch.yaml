@@ -1,0 +1,90 @@
+{{/*
+deployment-patch.yaml
+---------------------
+This ConfigMap carries the sidecar container spec as YAML text.
+It is NOT a standalone Deployment — it is a patch fragment meant to be
+merged into your existing application Deployment with a tool such as:
+
+  kubectl patch deployment <your-app> --patch "$(kubectl get cm \
+    {{ include "auth-sidecar.fullname" . }}-sidecar-spec \
+    -o jsonpath='{.data.sidecar-patch\.yaml}')"
+
+Or use it as the source for a Kustomize strategic-merge patch, or read it
+from your CI pipeline and apply it with `kubectl patch`.
+
+The volumes block must also be added to the pod spec once (it is included
+here for reference — deduplicate if your Deployment already has volumes).
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "auth-sidecar.fullname" . }}-sidecar-spec
+  labels:
+    {{- include "auth-sidecar.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+data:
+  # Paste the containers[] entry below into your Deployment's
+  # spec.template.spec.containers array.
+  sidecar-patch.yaml: |
+    spec:
+      template:
+        spec:
+          containers:
+            - name: auth-sidecar
+              image: {{ .Values.sidecarImage }}
+              imagePullPolicy: IfNotPresent
+              ports:
+                - name: sidecar-http
+                  containerPort: {{ .Values.sidecarPort }}
+                  protocol: TCP
+              env:
+                - name: AUTH_CLIENT_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.clientCredentialsSecret }}
+                      key: client_id
+                - name: AUTH_CLIENT_SECRET
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.clientCredentialsSecret }}
+                      key: client_secret
+              volumeMounts:
+                - name: sidecar-config
+                  mountPath: /etc/nginx/conf.d
+                  readOnly: true
+              resources:
+                requests:
+                  cpu: {{ .Values.resources.requests.cpu }}
+                  memory: {{ .Values.resources.requests.memory }}
+                limits:
+                  cpu: {{ .Values.resources.limits.cpu }}
+                  memory: {{ .Values.resources.limits.memory }}
+              livenessProbe:
+                httpGet:
+                  path: /_auth/logout
+                  port: {{ .Values.sidecarPort }}
+                  scheme: HTTP
+                initialDelaySeconds: 5
+                periodSeconds: 15
+                failureThreshold: 3
+              readinessProbe:
+                httpGet:
+                  path: /_auth/logout
+                  port: {{ .Values.sidecarPort }}
+                  scheme: HTTP
+                initialDelaySeconds: 3
+                periodSeconds: 10
+                failureThreshold: 3
+              securityContext:
+                allowPrivilegeEscalation: false
+                runAsNonRoot: true
+                runAsUser: 101
+                capabilities:
+                  drop:
+                    - ALL
+          volumes:
+            - name: sidecar-config
+              configMap:
+                name: {{ include "auth-sidecar.fullname" . }}-config

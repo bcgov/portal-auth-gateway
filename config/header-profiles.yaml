@@ -1,0 +1,33 @@
+profiles:
+  siteminder-compat:
+    description: "Mimics SiteMinder header injection for legacy .NET apps"
+    strip_inbound:
+      - "HTTP_SMGOV_*"
+      - "HTTP_SM_*"
+    mappings:
+      - claim: "identity.guid"
+        header: "HTTP_SMGOV_USERGUID"
+      - claim: "identity.username"
+        header: "HTTP_SM_UNIVERSALID"
+      - claim: "identity.user_type"
+        header: "HTTP_SMGOV_USERTYPE"
+      - claim: "bceid.businessGuid"
+        header: "HTTP_SMGOV_BUSINESSGUID"
+        omit_if_null: true
+    extra_headers:
+      - header: "HTTP_X_AUTH_METHOD"
+        claim: "auth_method"
+      - header: "HTTP_X_AUTH_SESSION"
+        claim: "session_id"
+
+  minimal:
+    description: "Lightweight header set for apps that just need identity"
+    strip_inbound:
+      - "HTTP_X_AUTH_*"
+    mappings:
+      - claim: "identity.guid"
+        header: "HTTP_X_AUTH_USER_GUID"
+      - claim: "identity.username"
+        header: "HTTP_X_AUTH_USERNAME"
+      - claim: "auth_method"
+        header: "HTTP_X_AUTH_METHOD"

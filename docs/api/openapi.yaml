@@ -1,0 +1,1654 @@
+openapi: 3.1.0
+
+info:
+  title: BC Gov Authentication Gateway
+  version: 1.0.0
+  description: |
+    Centralized authentication gateway for BC Government applications.
+
+    Supports two identity providers:
+    - **BCeID** (Basic and Business) via SAML 2.0 — for income assistance clients and business users
+    - **BC Services Card (BCSC)** via OpenID Connect — for citizen identity assurance
+
+    ## Integration Modes
+
+    Downstream apps integrate using one of two patterns:
+
+    | Mode | Description |
+    |------|-------------|
+    | `sidecar` | nginx auth-request proxy; gateway injects SiteMinder-compatible headers. App never handles tokens directly. |
+    | `jwt-direct` | App performs the PKCE-like code exchange itself and validates the JWT with the gateway's JWKS. |
+
+    ## Auth Flow Summary
+
+    1. App redirects user to `/auth/saml/login` or `/auth/oidc/login` with `app_id` and `redirect_uri`.
+    2. Gateway redirects to the Identity Provider (BCeID IdP or Keycloak/BCSC).
+    3. IdP posts back to the gateway's callback endpoint.
+    4. Gateway validates the assertion/token, creates a session, and redirects the user to the app's `redirect_uri` with a one-time `code`.
+    5. App (or sidecar) exchanges the `code` for tokens via `POST /auth/token`.
+    6. App validates the JWT directly (jwt-direct) or passes the opaque token to sidecar for introspection.
+
+    ## Rate Limiting
+
+    Auth initiation endpoints are rate-limited per source IP (default 60 req/min).
+    Token introspection is rate-limited per registered app (default 1000 req/min; configurable per app in `apps.yaml`).
+    Responses include `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `Retry-After` (when limited) headers.
+
+    ## Correlation IDs
+
+    Every request is assigned a `X-Correlation-ID`. If the inbound request includes this header it is propagated;
+    otherwise the gateway generates a UUID. All error responses include the `correlationId` field.
+  contact:
+    name: BC Gov Platform Services — Authentication Gateway
+    email: bcgov-authgateway@gov.bc.ca
+    url: https://github.com/bcgov/auth-gateway
+  license:
+    name: Apache 2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+
+servers:
+  - url: https://auth-gateway.gov.bc.ca
+    description: Production
+  - url: https://auth-gateway-test.apps.silver.devops.gov.bc.ca
+    description: Test (OpenShift Silver)
+  - url: https://auth-gateway-dev.apps.silver.devops.gov.bc.ca
+    description: Development (OpenShift Silver)
+  - url: http://localhost:3000
+    description: Local development
+
+tags:
+  - name: SAML
+    description: BCeID SAML 2.0 authentication — initiation and assertion consumer service
+  - name: OIDC
+    description: BC Services Card OpenID Connect authentication — initiation and code callback
+  - name: Token
+    description: Token issuance, refresh (v2), and RFC 7662 introspection
+  - name: Session
+    description: Session inspection for cookie-based flows
+  - name: Logout
+    description: Session termination and Single Logout (SLO) callback
+  - name: Discovery
+    description: OIDC Discovery document and JSON Web Key Set
+  - name: Health
+    description: Kubernetes liveness and readiness probes
+  - name: Metrics
+    description: Prometheus-format operational metrics
+  - name: Admin
+    description: App registry management (v2 — all endpoints return 501 Not Implemented)
+
+# ---------------------------------------------------------------------------
+# Security schemes
+# ---------------------------------------------------------------------------
+components:
+  securitySchemes:
+    basicAuth:
+      type: http
+      scheme: basic
+      description: |
+        HTTP Basic authentication using `client_id` as the username and
+        `client_secret` as the password.  Credentials must match a registered
+        app in `config/apps.yaml`.
+
+        Example header value (base64 of `myss-legacy:s3cr3t`):
+        `Authorization: Basic bXlzcy1sZWdhY3k6czNjcjN0`
+
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: auth_token
+      description: |
+        Opaque session token set by the gateway after a successful
+        `POST /auth/token` exchange.  Used by the session and logout endpoints.
+
+  # -------------------------------------------------------------------------
+  # Reusable parameters
+  # -------------------------------------------------------------------------
+  parameters:
+    CorrelationId:
+      name: X-Correlation-ID
+      in: header
+      required: false
+      schema:
+        type: string
+        format: uuid
+        example: "550e8400-e29b-41d4-a716-446655440000"
+      description: |
+        Optional request correlation ID. If supplied it is echoed in the
+        response and in all log entries for this request. If omitted the
+        gateway generates one.
+
+  # -------------------------------------------------------------------------
+  # Reusable response headers
+  # -------------------------------------------------------------------------
+  headers:
+    X-Correlation-ID:
+      description: Correlation ID assigned to this request.
+      schema:
+        type: string
+        format: uuid
+        example: "550e8400-e29b-41d4-a716-446655440000"
+
+    X-RateLimit-Limit:
+      description: Maximum number of requests allowed in the current window.
+      schema:
+        type: integer
+        example: 60
+
+    X-RateLimit-Remaining:
+      description: Number of requests remaining in the current window.
+      schema:
+        type: integer
+        example: 42
+
+    Retry-After:
+      description: |
+        Number of seconds to wait before retrying.  Only present on 429 responses.
+      schema:
+        type: integer
+        example: 60
+
+  # -------------------------------------------------------------------------
+  # Reusable schemas
+  # -------------------------------------------------------------------------
+  schemas:
+
+    # -- Identity -------------------------------------------------------------
+
+    NormalizedIdentity:
+      type: object
+      description: |
+        Normalized user identity produced by the gateway regardless of whether
+        the upstream IdP was BCeID (SAML) or BC Services Card (OIDC).
+      required:
+        - guid
+        - username
+        - user_type
+        - display_name
+        - auth_method
+      properties:
+        guid:
+          type: string
+          description: |
+            Globally unique, stable identifier for the user — sourced from
+            the BCeID GUID attribute or the BCSC `sub` claim.
+          example: "CDF6DB71B06547ED8D0314794E45172F"
+        username:
+          type: string
+          description: Human-readable login name.
+          example: "jsmith"
+        user_type:
+          type: string
+          enum:
+            - Individual
+            - Business
+            - Internal
+          description: |
+            Classification of the authenticated user.
+            - `Individual` — BCeID Basic or BCSC citizen
+            - `Business` — BCeID Business account
+            - `Internal` — IDIR / internal government user (reserved)
+          example: "Individual"
+        display_name:
+          type: string
+          description: Full name suitable for display in the UI.
+          example: "John Smith"
+        email:
+          type: string
+          format: email
+          nullable: true
+          description: Email address from the IdP. May be null if not provided.
+          example: "jsmith@example.com"
+        auth_method:
+          type: string
+          enum:
+            - bceid-saml
+            - bcsc-oidc
+          description: The authentication method used to establish this identity.
+          example: "bceid-saml"
+        bceid:
+          type: object
+          description: BCeID-specific attributes. Present only when `auth_method` is `bceid-saml`.
+          properties:
+            type:
+              type: string
+              enum:
+                - Basic
+                - Business
+              example: "Business"
+            business_guid:
+              type: string
+              nullable: true
+              description: BCeID Business GUID. Null for Basic accounts.
+              example: "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4"
+        bcsc:
+          type: object
+          description: BC Services Card-specific attributes. Present only when `auth_method` is `bcsc-oidc`.
+          properties:
+            sub:
+              type: string
+              description: BCSC subject identifier (from OIDC `sub` claim).
+              example: "did:example:123"
+
+    # -- Tokens ---------------------------------------------------------------
+
+    TokenResponse:
+      type: object
+      description: Successful token issuance response.
+      required:
+        - access_token
+        - token_type
+        - expires_in
+      properties:
+        access_token:
+          type: string
+          description: |
+            RS256-signed JWT containing the normalized identity and standard
+            claims (`iss`, `sub`, `aud`, `exp`, `iat`, `jti`).  Apps using
+            `jwt-direct` mode validate this signature against the gateway's JWKS.
+          example: "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImdhdGV3YXktMjAyNSJ9.eyJpc3MiOiJodHRwczovL2F1dGgtZ2F0ZXdheS5nb3YuYmMuY2EiLCJzdWIiOiJDREY2REI3MUI..."
+        token_type:
+          type: string
+          example: "Bearer"
+        expires_in:
+          type: integer
+          description: Lifetime of the access token in seconds.
+          example: 900
+        opaque_token:
+          type: string
+          description: |
+            Short random token that references the session in Redis.
+            Issued only when the app's `issue_opaque_token` config flag is
+            `true` (sidecar mode).  The nginx sidecar passes this to
+            `POST /auth/introspect` rather than forwarding the JWT to the
+            upstream app.
+          example: "tok_7f3a9c1e2b4d6e8f0a2c4e6f8b0d2e4f"
+
+    # -- Introspection --------------------------------------------------------
+
+    IntrospectionResponseActive:
+      type: object
+      description: Introspection response for a valid, unexpired token.
+      required:
+        - active
+        - sub
+        - client_id
+        - token_type
+        - exp
+        - iat
+        - iss
+        - aud
+        - auth_method
+        - identity
+        - session_id
+        - app_id
+      properties:
+        active:
+          type: boolean
+          example: true
+        sub:
+          type: string
+          description: Subject — the authenticated user's GUID.
+          example: "CDF6DB71B06547ED8D0314794E45172F"
+        client_id:
+          type: string
+          description: The `app_id` of the client that presented the token.
+          example: "myss-legacy"
+        token_type:
+          type: string
+          example: "Bearer"
+        exp:
+          type: integer
+          description: Token expiry as Unix epoch seconds.
+          example: 1711674900
+        iat:
+          type: integer
+          description: Token issued-at as Unix epoch seconds.
+          example: 1711674000
+        iss:
+          type: string
+          format: uri
+          example: "https://auth-gateway.gov.bc.ca"
+        aud:
+          type: string
+          description: Intended audience — the `app_id` the session was created for.
+          example: "myss-legacy"
+        auth_method:
+          type: string
+          enum:
+            - bceid-saml
+            - bcsc-oidc
+          example: "bceid-saml"
+        identity:
+          $ref: '#/components/schemas/NormalizedIdentity'
+        bceid:
+          type: object
+          description: BCeID-specific attributes, present when `auth_method` is `bceid-saml`.
+          properties:
+            type:
+              type: string
+              enum: [Basic, Business]
+              example: "Business"
+            business_guid:
+              type: string
+              nullable: true
+              example: "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4"
+        bcsc:
+          type: object
+          description: BCSC-specific attributes, present when `auth_method` is `bcsc-oidc`.
+          properties:
+            sub:
+              type: string
+              example: "did:example:123"
+        session_id:
+          type: string
+          format: uuid
+          description: Internal session identifier.
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        app_id:
+          type: string
+          description: The registered app for which this session was created.
+          example: "myss-legacy"
+
+    IntrospectionResponseInactive:
+      type: object
+      description: Introspection response for an invalid, expired, or unknown token.
+      required:
+        - active
+      properties:
+        active:
+          type: boolean
+          example: false
+
+    # -- Session --------------------------------------------------------------
+
+    SessionResponse:
+      type: object
+      required:
+        - session_id
+        - app_id
+        - identity
+        - expires_at
+      properties:
+        session_id:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        app_id:
+          type: string
+          example: "myss-legacy"
+        identity:
+          $ref: '#/components/schemas/NormalizedIdentity'
+        expires_at:
+          type: integer
+          description: Session expiry as Unix epoch seconds.
+          example: 1711674900
+
+    # -- Discovery ------------------------------------------------------------
+
+    JwksResponse:
+      type: object
+      description: JSON Web Key Set containing the gateway's public signing keys.
+      required:
+        - keys
+      properties:
+        keys:
+          type: array
+          items:
+            type: object
+            description: JSON Web Key (RFC 7517).
+            required:
+              - kty
+              - use
+              - alg
+              - kid
+              - n
+              - e
+            properties:
+              kty:
+                type: string
+                example: "RSA"
+              use:
+                type: string
+                example: "sig"
+              alg:
+                type: string
+                example: "RS256"
+              kid:
+                type: string
+                description: Key ID — matches the `kid` header in issued JWTs.
+                example: "gateway-2025"
+              n:
+                type: string
+                description: RSA modulus (base64url).
+                example: "0vx7agoebGcQSuuPiLJXZpt..."
+              e:
+                type: string
+                description: RSA public exponent (base64url).
+                example: "AQAB"
+
+    OidcDiscoveryDocument:
+      type: object
+      description: |
+        OpenID Connect Discovery document (RFC 8414 / OIDC Core §4).
+        Applications using `jwt-direct` mode may use this to discover
+        the JWKS URI and token validation parameters.
+      required:
+        - issuer
+        - authorization_endpoint
+        - token_endpoint
+        - jwks_uri
+        - introspection_endpoint
+        - response_types_supported
+        - subject_types_supported
+        - id_token_signing_alg_values_supported
+      properties:
+        issuer:
+          type: string
+          format: uri
+          example: "https://auth-gateway.gov.bc.ca"
+        authorization_endpoint:
+          type: string
+          format: uri
+          example: "https://auth-gateway.gov.bc.ca/auth/oidc/login"
+        token_endpoint:
+          type: string
+          format: uri
+          example: "https://auth-gateway.gov.bc.ca/auth/token"
+        jwks_uri:
+          type: string
+          format: uri
+          example: "https://auth-gateway.gov.bc.ca/.well-known/jwks.json"
+        introspection_endpoint:
+          type: string
+          format: uri
+          example: "https://auth-gateway.gov.bc.ca/auth/introspect"
+        end_session_endpoint:
+          type: string
+          format: uri
+          example: "https://auth-gateway.gov.bc.ca/auth/logout"
+        response_types_supported:
+          type: array
+          items:
+            type: string
+          example: ["code"]
+        subject_types_supported:
+          type: array
+          items:
+            type: string
+          example: ["public"]
+        id_token_signing_alg_values_supported:
+          type: array
+          items:
+            type: string
+          example: ["RS256"]
+        scopes_supported:
+          type: array
+          items:
+            type: string
+          example: ["openid", "profile", "email"]
+        token_endpoint_auth_methods_supported:
+          type: array
+          items:
+            type: string
+          example: ["client_secret_basic"]
+        grant_types_supported:
+          type: array
+          items:
+            type: string
+          example: ["authorization_code"]
+        claims_supported:
+          type: array
+          items:
+            type: string
+          example: ["sub", "iss", "aud", "exp", "iat", "jti", "auth_method", "identity"]
+
+    # -- Health ---------------------------------------------------------------
+
+    HealthResponse:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum: [ok, error]
+          example: "ok"
+        info:
+          type: object
+          description: Per-indicator health details (present on readiness check).
+          additionalProperties:
+            type: object
+            properties:
+              status:
+                type: string
+                example: "up"
+        error:
+          type: object
+          description: Per-indicator error details (present when status is `error`).
+          additionalProperties:
+            type: object
+            properties:
+              status:
+                type: string
+                example: "down"
+              message:
+                type: string
+                example: "connection refused"
+        details:
+          type: object
+          description: Combined info + error details.
+          additionalProperties:
+            type: object
+
+    # -- Admin ----------------------------------------------------------------
+
+    AppRegistration:
+      type: object
+      required:
+        - app_id
+        - name
+        - integration_mode
+        - auth_methods
+        - redirect_uris
+      properties:
+        app_id:
+          type: string
+          description: Unique identifier for the app. Must be URL-safe.
+          example: "my-new-app"
+        name:
+          type: string
+          example: "My New Application"
+        description:
+          type: string
+          example: "Government employee self-service portal"
+        integration_mode:
+          type: string
+          enum: [sidecar, jwt-direct]
+          example: "jwt-direct"
+        enabled:
+          type: boolean
+          default: true
+        auth_methods:
+          type: array
+          items:
+            type: string
+            enum: [bceid-saml, bcsc-oidc]
+          example: ["bceid-saml", "bcsc-oidc"]
+        redirect_uris:
+          type: array
+          items:
+            type: string
+            format: uri
+          example: ["https://myapp.gov.bc.ca/auth/callback"]
+        logout_uris:
+          type: array
+          items:
+            type: string
+            format: uri
+          example: ["https://myapp.gov.bc.ca/logout"]
+        tokens:
+          type: object
+          properties:
+            jwt_lifetime_seconds:
+              type: integer
+              default: 900
+              example: 900
+            refresh_token_lifetime_seconds:
+              type: integer
+              default: 28800
+              example: 28800
+            issue_opaque_token:
+              type: boolean
+              default: false
+        rate_limits:
+          type: object
+          properties:
+            introspect_per_minute:
+              type: integer
+              example: 1000
+        sidecar:
+          type: object
+          description: Required when `integration_mode` is `sidecar`.
+          properties:
+            header_profile:
+              type: string
+              enum: [siteminder-compat, minimal]
+              example: "siteminder-compat"
+            cache_introspect_seconds:
+              type: integer
+              example: 30
+
+    # -- Errors ---------------------------------------------------------------
+
+    ErrorResponse:
+      type: object
+      description: Standard error response shape for all 4xx and 5xx responses.
+      required:
+        - statusCode
+        - message
+        - timestamp
+        - correlationId
+      properties:
+        statusCode:
+          type: integer
+          description: HTTP status code.
+          example: 400
+        message:
+          type: string
+          description: Human-readable error description.
+          example: "app_id and redirect_uri are required"
+        timestamp:
+          type: string
+          format: date-time
+          description: ISO 8601 UTC timestamp when the error occurred.
+          example: "2025-03-28T17:30:00.000Z"
+        correlationId:
+          type: string
+          description: |
+            Correlation ID for this request. Quote this value when
+            raising support tickets.
+          example: "550e8400-e29b-41d4-a716-446655440000"
+
+    NotImplementedResponse:
+      type: object
+      description: Response body for v2 stub endpoints.
+      required:
+        - statusCode
+        - message
+        - timestamp
+        - correlationId
+      properties:
+        statusCode:
+          type: integer
+          example: 501
+        message:
+          type: string
+          example: "Not Implemented — planned for v2"
+        timestamp:
+          type: string
+          format: date-time
+          example: "2025-03-28T17:30:00.000Z"
+        correlationId:
+          type: string
+          example: "550e8400-e29b-41d4-a716-446655440000"
+
+  # -------------------------------------------------------------------------
+  # Reusable responses
+  # -------------------------------------------------------------------------
+  responses:
+
+    BadRequest:
+      description: Bad Request — missing or invalid parameters.
+      headers:
+        X-Correlation-ID:
+          $ref: '#/components/headers/X-Correlation-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            statusCode: 400
+            message: "app_id and redirect_uri are required"
+            timestamp: "2025-03-28T17:30:00.000Z"
+            correlationId: "550e8400-e29b-41d4-a716-446655440000"
+
+    Unauthorized:
+      description: Unauthorized — invalid or missing credentials / token.
+      headers:
+        X-Correlation-ID:
+          $ref: '#/components/headers/X-Correlation-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            statusCode: 401
+            message: "Invalid or expired authorization code"
+            timestamp: "2025-03-28T17:30:00.000Z"
+            correlationId: "550e8400-e29b-41d4-a716-446655440000"
+
+    TooManyRequests:
+      description: Too Many Requests — rate limit exceeded.
+      headers:
+        X-Correlation-ID:
+          $ref: '#/components/headers/X-Correlation-ID'
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/X-RateLimit-Limit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            statusCode: 429
+            message: "Too many requests — try again in 60 seconds"
+            timestamp: "2025-03-28T17:30:00.000Z"
+            correlationId: "550e8400-e29b-41d4-a716-446655440000"
+
+    NotImplemented:
+      description: Not Implemented — this endpoint is planned for v2.
+      headers:
+        X-Correlation-ID:
+          $ref: '#/components/headers/X-Correlation-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/NotImplementedResponse'
+          example:
+            statusCode: 501
+            message: "Not Implemented — planned for v2"
+            timestamp: "2025-03-28T17:30:00.000Z"
+            correlationId: "550e8400-e29b-41d4-a716-446655440000"
+
+# =============================================================================
+# Paths
+# =============================================================================
+paths:
+
+  # ---------------------------------------------------------------------------
+  # SAML
+  # ---------------------------------------------------------------------------
+
+  /auth/saml/login:
+    get:
+      tags: [SAML]
+      summary: Initiate BCeID SAML authentication
+      operationId: samlLogin
+      description: |
+        Validates the `app_id` and `redirect_uri` against the app registry and
+        redirects the browser to the BCeID Identity Provider (IdP) SSO URL.
+
+        The gateway encodes `{ appId, redirectUri }` as base64 JSON in the
+        SAML `RelayState` parameter so it can be recovered at the callback.
+
+        **Rate limit:** 60 requests per source IP per minute.
+      parameters:
+        - name: app_id
+          in: query
+          required: true
+          description: |
+            The registered application identifier.  Must match an `app_id`
+            entry in `config/apps.yaml` that has `bceid-saml` in its
+            `auth_methods` list.
+          schema:
+            type: string
+            example: "myss-legacy"
+        - name: redirect_uri
+          in: query
+          required: true
+          description: |
+            The URI to which the gateway will redirect the user after a
+            successful authentication.  Must be pre-registered in the app's
+            `redirect_uris` list.
+          schema:
+            type: string
+            format: uri
+            example: "http://localhost:64649/Auth/Login/"
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '302':
+          description: |
+            Redirect to BCeID IdP SSO URL with SAML `AuthnRequest` and
+            `RelayState`.
+          headers:
+            Location:
+              description: BCeID IdP SSO URL.
+              schema:
+                type: string
+                format: uri
+                example: "https://www.bceid.ca/sso/saml2/authenticate?SAMLRequest=..."
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /auth/saml/callback:
+    post:
+      tags: [SAML]
+      summary: BCeID SAML Assertion Consumer Service (ACS)
+      operationId: samlCallback
+      description: |
+        Receives the SAML `SAMLResponse` POST from the BCeID IdP.
+
+        The gateway:
+        1. Validates the SAML assertion signature (via `@node-saml/passport-saml`
+           in production).
+        2. Extracts and normalizes the BCeID identity attributes.
+        3. Creates a session and stores it in Redis.
+        4. Generates a one-time authorization `code` (UUID).
+        5. Redirects the browser to the registered `redirect_uri` with
+           `?code=<authorization_code>`.
+
+        The app (or sidecar) exchanges the code at `POST /auth/token`.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required:
+                - RelayState
+                - SAMLResponse
+              properties:
+                RelayState:
+                  type: string
+                  description: |
+                    Base64-encoded JSON containing `{ "appId": "...", "redirectUri": "..." }`.
+                    Set by the gateway at `/auth/saml/login`.
+                  example: "eyJhcHBJZCI6Im15c3MtbGVnYWN5IiwicmVkaXJlY3RVcmkiOiJodHRwOi8vbG9jYWxob3N0OjY0NjQ5L0F1dGgvTG9naW4vIn0="
+                SAMLResponse:
+                  type: string
+                  description: Base64-encoded SAML assertion from the BCeID IdP.
+                  example: "PHNhbWxwOlJlc3BvbnNlIHhtbG5zOnNhbWxwPSJ1cm46b2FzaXM6..."
+            examples:
+              bceidBusiness:
+                summary: BCeID Business callback
+                value:
+                  RelayState: "eyJhcHBJZCI6Im15c3MtbGVnYWN5IiwicmVkaXJlY3RVcmkiOiJodHRwOi8vbG9jYWxob3N0OjY0NjQ5L0F1dGgvTG9naW4vIn0="
+                  SAMLResponse: "PHNhbWxwOlJlc3BvbnNlPi4uLjwvc2FtbHA6UmVzcG9uc2U+"
+      responses:
+        '302':
+          description: |
+            Redirect to the registered `redirect_uri` with the one-time
+            authorization code appended as `?code=<uuid>`.
+          headers:
+            Location:
+              description: App callback URL with `?code=<one-time-code>`.
+              schema:
+                type: string
+                format: uri
+                example: "http://localhost:64649/Auth/Login/?code=f47ac10b-58cc-4372-a567-0e02b2c3d479"
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  # ---------------------------------------------------------------------------
+  # OIDC
+  # ---------------------------------------------------------------------------
+
+  /auth/oidc/login:
+    get:
+      tags: [OIDC]
+      summary: Initiate BC Services Card OIDC authentication
+      operationId: oidcLogin
+      description: |
+        Generates a PKCE `code_verifier`/`code_challenge` pair and
+        constructs the Keycloak / BCSC authorization URL.
+
+        The `state` parameter is a base64url-encoded JSON blob containing
+        `{ appId, redirectUri }` and a nonce.  The PKCE `code_verifier` is
+        stored in Redis keyed by `state` until the callback.
+
+        **Rate limit:** 60 requests per source IP per minute.
+      parameters:
+        - name: app_id
+          in: query
+          required: true
+          description: |
+            Registered application identifier. Must have `bcsc-oidc` in its
+            `auth_methods` list.
+          schema:
+            type: string
+            example: "myss-legacy"
+        - name: redirect_uri
+          in: query
+          required: true
+          description: Must be pre-registered in the app's `redirect_uris`.
+          schema:
+            type: string
+            format: uri
+            example: "http://localhost:64649/Auth/Login/"
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '302':
+          description: Redirect to Keycloak/BCSC authorization endpoint.
+          headers:
+            Location:
+              description: BCSC authorization URL with PKCE parameters.
+              schema:
+                type: string
+                format: uri
+                example: "https://oidc.gov.bc.ca/auth/realms/bcsc/protocol/openid-connect/auth?client_id=...&code_challenge=..."
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /auth/oidc/callback:
+    get:
+      tags: [OIDC]
+      summary: BC Services Card OIDC authorization code callback
+      operationId: oidcCallback
+      description: |
+        Receives the authorization code and state from the BCSC/Keycloak IdP
+        after user authentication.
+
+        The gateway:
+        1. Retrieves and consumes the PKCE `code_verifier` from Redis using `state`.
+        2. Exchanges the authorization code for an ID token at the Keycloak
+           token endpoint (including the `code_verifier`).
+        3. Validates the ID token signature via Keycloak JWKS (production).
+        4. Normalizes the BCSC identity claims.
+        5. Creates a session and generates a one-time authorization `code`.
+        6. Redirects the browser to the registered `redirect_uri` with `?code=<uuid>`.
+      parameters:
+        - name: code
+          in: query
+          required: true
+          description: Authorization code issued by Keycloak/BCSC.
+          schema:
+            type: string
+            example: "abc123def456"
+        - name: state
+          in: query
+          required: true
+          description: |
+            Base64url-encoded opaque state blob set at `/auth/oidc/login`.
+            Contains `{ appId, redirectUri }` and is used to retrieve the
+            PKCE verifier from Redis.
+          schema:
+            type: string
+            example: "eyJhcHBJZCI6Im15c3MtbGVnYWN5IiwicmVkaXJlY3RVcmkiOiJodHRwOi8vbG9jYWxob3N0OjY0NjQ5L0F1dGgvTG9naW4vIn0"
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '302':
+          description: |
+            Redirect to the registered `redirect_uri` with the one-time
+            authorization code appended as `?code=<uuid>`.
+          headers:
+            Location:
+              description: App callback URL with `?code=<one-time-code>`.
+              schema:
+                type: string
+                format: uri
+                example: "http://localhost:64649/Auth/Login/?code=a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  # ---------------------------------------------------------------------------
+  # Token
+  # ---------------------------------------------------------------------------
+
+  /auth/token:
+    post:
+      tags: [Token]
+      summary: Exchange authorization code for tokens
+      operationId: issueToken
+      security:
+        - basicAuth: []
+      description: |
+        Exchanges the one-time `code` issued by the SAML or OIDC callback for
+        a JWT access token (and optionally an opaque token for sidecar use).
+
+        **Authentication:** HTTP Basic — `client_id:client_secret` matching a
+        registered app in `config/apps.yaml`.
+
+        **The code is single-use.** A second attempt with the same code returns
+        401. Codes expire after a short TTL (Redis-backed, typically 60 seconds).
+
+        Currently only `grant_type=authorization_code` is supported.
+        Refresh token grant is planned for v2.
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required:
+                - grant_type
+                - code
+              properties:
+                grant_type:
+                  type: string
+                  enum: [authorization_code]
+                  example: "authorization_code"
+                code:
+                  type: string
+                  description: One-time authorization code from the SAML or OIDC callback.
+                  example: "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+                redirect_uri:
+                  type: string
+                  format: uri
+                  description: |
+                    The redirect URI used in the original login request.
+                    Included for RFC 6749 compliance; validation is performed
+                    at the login step.
+                  example: "http://localhost:64649/Auth/Login/"
+            examples:
+              sidecarApp:
+                summary: Sidecar app (receives opaque_token)
+                value:
+                  grant_type: "authorization_code"
+                  code: "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+                  redirect_uri: "http://localhost:64649/Auth/Login/"
+              jwtDirectApp:
+                summary: JWT-direct app (no opaque_token)
+                value:
+                  grant_type: "authorization_code"
+                  code: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+      responses:
+        '200':
+          description: Token issued successfully.
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+              examples:
+                sidecarResponse:
+                  summary: Sidecar app response (includes opaque_token)
+                  value:
+                    access_token: "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImdhdGV3YXktMjAyNSJ9.eyJpc3MiOiJodHRwczovL2F1dGgtZ2F0ZXdheS5nb3YuYmMuY2EiLCJzdWIiOiJDREY2REI3MUI..."
+                    token_type: "Bearer"
+                    expires_in: 900
+                    opaque_token: "tok_7f3a9c1e2b4d6e8f0a2c4e6f8b0d2e4f"
+                jwtDirectResponse:
+                  summary: JWT-direct app response (no opaque_token)
+                  value:
+                    access_token: "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImdhdGV3YXktMjAyNSJ9..."
+                    token_type: "Bearer"
+                    expires_in: 3600
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/token/refresh:
+    post:
+      tags: [Token]
+      summary: Refresh an expired JWT (v2 — not yet implemented)
+      operationId: refreshToken
+      security:
+        - basicAuth: []
+      description: |
+        Exchanges a `refresh_token` for a new JWT access token.
+
+        **Status:** Planned for v2. Currently returns 501.
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required:
+                - grant_type
+                - refresh_token
+              properties:
+                grant_type:
+                  type: string
+                  enum: [refresh_token]
+                  example: "refresh_token"
+                refresh_token:
+                  type: string
+                  example: "tok_refresh_a1b2c3d4e5f6"
+      responses:
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+
+  /auth/introspect:
+    post:
+      tags: [Token]
+      summary: Introspect an opaque token (RFC 7662)
+      operationId: introspectToken
+      security:
+        - basicAuth: []
+      description: |
+        Validates an opaque token and returns the full session context.
+
+        This endpoint is the critical path for **sidecar-mode** apps:
+        the nginx `auth_request` proxy calls this on every inbound request
+        to decide whether to forward or reject the upstream call and which
+        identity headers to inject.
+
+        Per RFC 7662 the response is always HTTP 200. An invalid or expired
+        token returns `{ "active": false }`.
+
+        **Authentication:** HTTP Basic — `client_id:client_secret`.
+
+        **Rate limit:** Per-app limit from `apps.yaml` (`rate_limits.introspect_per_minute`).
+        Default is 1000/min. The `myss-legacy` app is configured for 2000/min.
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required:
+                - token
+              properties:
+                token:
+                  type: string
+                  description: The opaque token to introspect.
+                  example: "tok_7f3a9c1e2b4d6e8f0a2c4e6f8b0d2e4f"
+      responses:
+        '200':
+          description: |
+            Introspection result. Always 200 per RFC 7662 —
+            check the `active` field to determine token validity.
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/IntrospectionResponseActive'
+                  - $ref: '#/components/schemas/IntrospectionResponseInactive'
+              examples:
+                activeToken:
+                  summary: Valid active token (BCeID Business)
+                  value:
+                    active: true
+                    sub: "CDF6DB71B06547ED8D0314794E45172F"
+                    client_id: "myss-legacy"
+                    token_type: "Bearer"
+                    exp: 1711674900
+                    iat: 1711674000
+                    iss: "https://auth-gateway.gov.bc.ca"
+                    aud: "myss-legacy"
+                    auth_method: "bceid-saml"
+                    identity:
+                      guid: "CDF6DB71B06547ED8D0314794E45172F"
+                      username: "jsmith"
+                      user_type: "Business"
+                      display_name: "John Smith"
+                      email: "jsmith@example.com"
+                      auth_method: "bceid-saml"
+                    bceid:
+                      type: "Business"
+                      business_guid: "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4"
+                    session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                    app_id: "myss-legacy"
+                activeTokenBcsc:
+                  summary: Valid active token (BC Services Card)
+                  value:
+                    active: true
+                    sub: "did:example:123"
+                    client_id: "myss-legacy"
+                    token_type: "Bearer"
+                    exp: 1711674900
+                    iat: 1711674000
+                    iss: "https://auth-gateway.gov.bc.ca"
+                    aud: "myss-legacy"
+                    auth_method: "bcsc-oidc"
+                    identity:
+                      guid: "did:example:123"
+                      username: "jdoe"
+                      user_type: "Individual"
+                      display_name: "Jane Doe"
+                      email: "jdoe@example.com"
+                      auth_method: "bcsc-oidc"
+                    bcsc:
+                      sub: "did:example:123"
+                    session_id: "b2c3d4e5-f6a7-8901-bcde-f12345678901"
+                    app_id: "myss-legacy"
+                inactiveToken:
+                  summary: Invalid or expired token
+                  value:
+                    active: false
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  # ---------------------------------------------------------------------------
+  # Session
+  # ---------------------------------------------------------------------------
+
+  /auth/session:
+    get:
+      tags: [Session]
+      summary: Get current session info
+      operationId: getSession
+      security:
+        - cookieAuth: []
+      description: |
+        Returns the session identity and expiry for the authenticated user.
+
+        Reads the `auth_token` cookie (opaque token) set after a successful
+        `POST /auth/token` exchange.  Intended for browser-based apps that
+        need to render user information or check session state without
+        performing a full token introspection.
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          description: Current session information.
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionResponse'
+              example:
+                session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                app_id: "myss-legacy"
+                identity:
+                  guid: "CDF6DB71B06547ED8D0314794E45172F"
+                  username: "jsmith"
+                  user_type: "Business"
+                  display_name: "John Smith"
+                  email: "jsmith@example.com"
+                  auth_method: "bceid-saml"
+                  bceid:
+                    type: "Business"
+                    business_guid: "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4"
+                expires_at: 1711674900
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ---------------------------------------------------------------------------
+  # Logout
+  # ---------------------------------------------------------------------------
+
+  /auth/logout:
+    post:
+      tags: [Logout]
+      summary: Terminate the current session
+      operationId: logout
+      description: |
+        Destroys the session associated with the opaque token.
+
+        The token is sourced from (in priority order):
+        1. `auth_token` cookie
+        2. `token` field in the request body
+
+        After destroying the session the gateway:
+        - Clears the `auth_token` cookie.
+        - Redirects the browser to the app's registered `logout_uri`
+          (or `/` if not configured).
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: false
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                token:
+                  type: string
+                  description: |
+                    Opaque token to revoke. Use this when posting from a
+                    server-side component that does not send cookies.
+                  example: "tok_7f3a9c1e2b4d6e8f0a2c4e6f8b0d2e4f"
+      responses:
+        '302':
+          description: Session destroyed. Redirect to the app's logout URI.
+          headers:
+            Location:
+              description: Registered `logout_uri` for the app, or `/`.
+              schema:
+                type: string
+                format: uri
+                example: "http://localhost:64649/Logoff.html"
+            Set-Cookie:
+              description: |
+                Clears the `auth_token` cookie (`Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax`).
+              schema:
+                type: string
+                example: "auth_token=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax"
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+
+  /auth/logout/callback:
+    get:
+      tags: [Logout]
+      summary: Single Logout (SLO) callback
+      operationId: sloCallback
+      description: |
+        Receives the IdP-initiated Single Logout notification and redirects
+        the browser to the registered `logout_uri` for the specified app.
+
+        Used when the BCeID IdP or Keycloak initiates a global sign-out
+        across all registered sessions for a user.
+      parameters:
+        - name: app_id
+          in: query
+          required: false
+          description: |
+            The app whose `logout_uri` to use for the final redirect.
+            If omitted or unknown, the gateway redirects to `/`.
+          schema:
+            type: string
+            example: "myss-legacy"
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '302':
+          description: Redirect to the app's registered logout URI.
+          headers:
+            Location:
+              description: Registered `logout_uri` or `/`.
+              schema:
+                type: string
+                format: uri
+                example: "http://localhost:64649/Logoff.html"
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+
+  # ---------------------------------------------------------------------------
+  # Discovery
+  # ---------------------------------------------------------------------------
+
+  /.well-known/jwks.json:
+    get:
+      tags: [Discovery]
+      summary: JSON Web Key Set
+      operationId: getJwks
+      description: |
+        Returns the gateway's public RSA keys in JSON Web Key Set (JWKS) format.
+
+        Apps using `jwt-direct` integration mode should:
+        1. Fetch this endpoint at startup and cache the keys.
+        2. Validate every inbound JWT's `kid` header against this set.
+        3. Refresh the cache if a `kid` is not found (key rotation).
+
+        Keys are RSA-2048 with algorithm `RS256`.  The `kid` field matches
+        the `kid` claim in issued JWTs.
+      responses:
+        '200':
+          description: JWKS document.
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+            Cache-Control:
+              description: |
+                Keys are stable for the lifetime of a deployment.
+                Recommended to cache for 1 hour.
+              schema:
+                type: string
+                example: "public, max-age=3600"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JwksResponse'
+              example:
+                keys:
+                  - kty: "RSA"
+                    use: "sig"
+                    alg: "RS256"
+                    kid: "gateway-2025"
+                    n: "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw"
+                    e: "AQAB"
+
+  /.well-known/openid-configuration:
+    get:
+      tags: [Discovery]
+      summary: OpenID Connect Discovery document
+      operationId: getOidcDiscovery
+      description: |
+        Returns the gateway's OpenID Connect Discovery document per
+        RFC 8414 and OIDC Core §4.
+
+        `jwt-direct` apps may use this to auto-configure token validation.
+      responses:
+        '200':
+          description: OIDC Discovery document.
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OidcDiscoveryDocument'
+              example:
+                issuer: "https://auth-gateway.gov.bc.ca"
+                authorization_endpoint: "https://auth-gateway.gov.bc.ca/auth/oidc/login"
+                token_endpoint: "https://auth-gateway.gov.bc.ca/auth/token"
+                jwks_uri: "https://auth-gateway.gov.bc.ca/.well-known/jwks.json"
+                introspection_endpoint: "https://auth-gateway.gov.bc.ca/auth/introspect"
+                end_session_endpoint: "https://auth-gateway.gov.bc.ca/auth/logout"
+                response_types_supported: ["code"]
+                subject_types_supported: ["public"]
+                id_token_signing_alg_values_supported: ["RS256"]
+                scopes_supported: ["openid", "profile", "email"]
+                token_endpoint_auth_methods_supported: ["client_secret_basic"]
+                grant_types_supported: ["authorization_code"]
+                claims_supported:
+                  - sub
+                  - iss
+                  - aud
+                  - exp
+                  - iat
+                  - jti
+                  - auth_method
+                  - identity
+
+  # ---------------------------------------------------------------------------
+  # Health
+  # ---------------------------------------------------------------------------
+
+  /health:
+    get:
+      tags: [Health]
+      summary: Liveness probe
+      operationId: healthLiveness
+      description: |
+        Kubernetes liveness probe. Returns 200 if the Node.js process is
+        running and event loop is healthy.
+
+        Does **not** check database or Redis connectivity — those are
+        covered by `/health/ready`.
+      responses:
+        '200':
+          description: Application is alive.
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: "ok"
+
+  /health/ready:
+    get:
+      tags: [Health]
+      summary: Readiness probe
+      operationId: healthReadiness
+      description: |
+        Kubernetes readiness probe. Returns 200 only when all downstream
+        dependencies are reachable:
+
+        - **PostgreSQL** — `database` indicator (TypeORM `pingCheck`)
+        - **Redis** — implicit (checked via session service operations)
+
+        A 503 response means the pod should not receive traffic.
+      responses:
+        '200':
+          description: Application is ready to serve traffic.
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: "ok"
+                info:
+                  database:
+                    status: "up"
+                details:
+                  database:
+                    status: "up"
+        '503':
+          description: One or more dependencies are unavailable.
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: "error"
+                info: {}
+                error:
+                  database:
+                    status: "down"
+                    message: "connect ECONNREFUSED 127.0.0.1:5432"
+                details:
+                  database:
+                    status: "down"
+                    message: "connect ECONNREFUSED 127.0.0.1:5432"
+
+  # ---------------------------------------------------------------------------
+  # Metrics
+  # ---------------------------------------------------------------------------
+
+  /metrics:
+    get:
+      tags: [Metrics]
+      summary: Prometheus metrics
+      operationId: getMetrics
+      description: |
+        Returns Prometheus-format text metrics for scraping by the
+        OpenShift monitoring stack or a standalone Prometheus instance.
+
+        Key metrics exposed:
+        - `auth_gateway_auth_attempts_total` — counter by `app_id`, `auth_method`, `outcome`
+        - `auth_gateway_token_issues_total` — counter by `app_id`
+        - `auth_gateway_introspect_requests_total` — counter by `app_id`, `active`
+        - `auth_gateway_session_active` — gauge of active sessions
+        - `auth_gateway_http_request_duration_seconds` — histogram
+        - Standard `process_*` and `nodejs_*` metrics from `prom-client`
+      responses:
+        '200':
+          description: Prometheus metrics text.
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: |
+                # HELP auth_gateway_auth_attempts_total Total authentication attempts
+                # TYPE auth_gateway_auth_attempts_total counter
+                auth_gateway_auth_attempts_total{app_id="myss-legacy",auth_method="bceid-saml",outcome="success"} 1042
+                auth_gateway_auth_attempts_total{app_id="myss-legacy",auth_method="bceid-saml",outcome="failure"} 7
+                # HELP auth_gateway_session_active Currently active sessions
+                # TYPE auth_gateway_session_active gauge
+                auth_gateway_session_active 284
+
+  # ---------------------------------------------------------------------------
+  # Admin (v2 stubs)
+  # ---------------------------------------------------------------------------
+
+  /admin/apps:
+    get:
+      tags: [Admin]
+      summary: List registered applications (v2)
+      operationId: listApps
+      security:
+        - basicAuth: []
+      description: |
+        Returns the full list of registered application configurations.
+
+        **Status:** Not implemented. Planned for v2. Currently the app
+        registry is managed via `config/apps.yaml` deployed with the pod.
+      responses:
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+
+    post:
+      tags: [Admin]
+      summary: Register a new application (v2)
+      operationId: registerApp
+      security:
+        - basicAuth: []
+      description: |
+        Registers a new application with the auth gateway.
+
+        **Status:** Not implemented. Planned for v2.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppRegistration'
+      responses:
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+
+  /admin/apps/{id}:
+    put:
+      tags: [Admin]
+      summary: Update a registered application (v2)
+      operationId: updateApp
+      security:
+        - basicAuth: []
+      description: |
+        Updates the configuration of an existing registered application.
+
+        **Status:** Not implemented. Planned for v2.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The `app_id` of the application to update.
+          schema:
+            type: string
+            example: "myss-legacy"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppRegistration'
+      responses:
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+
+    delete:
+      tags: [Admin]
+      summary: Deregister an application (v2)
+      operationId: deregisterApp
+      security:
+        - basicAuth: []
+      description: |
+        Removes a registered application from the gateway.
+        All active sessions for the app are terminated.
+
+        **Status:** Not implemented. Planned for v2.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The `app_id` of the application to deregister.
+          schema:
+            type: string
+            example: "myss-legacy"
+      responses:
+        '501':
+          $ref: '#/components/responses/NotImplemented'

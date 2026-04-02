@@ -1,0 +1,37 @@
+import * as Joi from 'joi';
+
+export const configValidationSchema = Joi.object({
+  PORT: Joi.number().default(3000),
+  NODE_ENV: Joi.string()
+    .valid('development', 'test', 'production')
+    .default('development'),
+  DB_HOST: Joi.string().default('localhost'),
+  DB_PORT: Joi.number().default(5432),
+  DB_USERNAME: Joi.string().default('authgateway'),
+  DB_PASSWORD: Joi.string().default('authgateway'),
+  DB_DATABASE: Joi.string().default('authgateway'),
+  REDIS_HOST: Joi.string().default('localhost'),
+  REDIS_PORT: Joi.number().default(6379),
+  REDIS_PASSWORD: Joi.string().optional().allow(''),
+  JWT_PRIVATE_KEY_PATH: Joi.string().optional().allow(''),
+  JWT_PRIVATE_KEY: Joi.string().optional().allow(''),
+  JWT_ISSUER: Joi.string().default('https://auth-gateway.gov.bc.ca'),
+  JWT_DEFAULT_LIFETIME: Joi.number().default(900),
+  SAML_SP_ENTITY_ID: Joi.string().optional().allow(''),
+  SAML_SP_ACS_URL: Joi.string().optional().allow(''),
+  SAML_IDP_ENTITY_ID: Joi.string().optional().allow(''),
+  SAML_IDP_SSO_URL: Joi.string().optional().allow(''),
+  SAML_IDP_CERT: Joi.string().optional().allow(''),
+  SAML_SP_PRIVATE_KEY: Joi.string().optional().allow(''),
+  SAML_SP_CERT: Joi.string().optional().allow(''),
+  OIDC_ISSUER: Joi.string().optional().allow(''),
+  OIDC_CLIENT_ID: Joi.string().optional().allow(''),
+  OIDC_CLIENT_SECRET: Joi.string().optional().allow(''),
+  OIDC_CALLBACK_URL: Joi.string().optional().allow(''),
+  OIDC_SCOPE: Joi.string().default('openid profile email'),
+  APP_REGISTRY_PATH: Joi.string().default('config/apps.yaml'),
+  RATE_LIMIT_AUTH_PER_IP: Joi.number().default(60),
+  RATE_LIMIT_INTROSPECT_PER_APP: Joi.number().default(1000),
+  RATE_LIMIT_GLOBAL: Joi.number().default(5000),
+  BASE_URL: Joi.string().default('https://auth-gateway.gov.bc.ca'),
+});

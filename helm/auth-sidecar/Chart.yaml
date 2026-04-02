@@ -1,0 +1,14 @@
+apiVersion: v2
+name: auth-sidecar
+description: Authentication sidecar for BC Gov Auth Gateway
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - authentication
+  - sidecar
+  - nginx
+  - bcgov
+home: https://github.com/bcgov/auth-gateway
+maintainers:
+  - name: BC Gov Platform Services

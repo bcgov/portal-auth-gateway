@@ -1,0 +1,24 @@
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: auth-gateway
+  labels:
+    app: auth-gateway
+    app.kubernetes.io/name: auth-gateway
+    app.kubernetes.io/component: authentication
+    app.kubernetes.io/part-of: bc-gov-auth-platform
+  annotations:
+    haproxy.router.openshift.io/timeout: 60s
+    haproxy.router.openshift.io/redirect-schemes: "https"
+spec:
+  host: auth-gateway.apps.gold.devops.gov.bc.ca
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+  port:
+    targetPort: http
+  to:
+    kind: Service
+    name: auth-gateway
+    weight: 100
+  wildcardPolicy: None

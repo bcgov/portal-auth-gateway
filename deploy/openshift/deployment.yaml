@@ -1,0 +1,140 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-gateway
+  labels:
+    app: auth-gateway
+    app.kubernetes.io/name: auth-gateway
+    app.kubernetes.io/component: authentication
+    app.kubernetes.io/part-of: bc-gov-auth-platform
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: auth-gateway
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: auth-gateway
+        app.kubernetes.io/name: auth-gateway
+        app.kubernetes.io/component: authentication
+      annotations:
+        # Vault Agent sidecar injection — pulls secrets at pod startup.
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/role: "auth-gateway"
+        vault.hashicorp.com/agent-inject-secret-db: "secret/auth-gateway/db"
+        vault.hashicorp.com/agent-inject-template-db: |
+          {{- with secret "secret/auth-gateway/db" -}}
+          export DATABASE_HOST="{{ .Data.data.host }}"
+          export DATABASE_PORT="{{ .Data.data.port }}"
+          export DATABASE_NAME="{{ .Data.data.name }}"
+          export DATABASE_USERNAME="{{ .Data.data.username }}"
+          export DATABASE_PASSWORD="{{ .Data.data.password }}"
+          {{- end }}
+        vault.hashicorp.com/agent-inject-secret-jwt: "secret/auth-gateway/jwt"
+        vault.hashicorp.com/agent-inject-template-jwt: |
+          {{- with secret "secret/auth-gateway/jwt" -}}
+          export JWT_PRIVATE_KEY="{{ .Data.data.private_key }}"
+          export JWT_PUBLIC_KEY="{{ .Data.data.public_key }}"
+          {{- end }}
+        vault.hashicorp.com/agent-inject-secret-saml: "secret/auth-gateway/saml"
+        vault.hashicorp.com/agent-inject-template-saml: |
+          {{- with secret "secret/auth-gateway/saml" -}}
+          export SAML_PRIVATE_KEY="{{ .Data.data.private_key }}"
+          export SAML_CERTIFICATE="{{ .Data.data.certificate }}"
+          {{- end }}
+        vault.hashicorp.com/agent-inject-secret-oidc: "secret/auth-gateway/oidc"
+        vault.hashicorp.com/agent-inject-template-oidc: |
+          {{- with secret "secret/auth-gateway/oidc" -}}
+          export OIDC_CLIENT_SECRET="{{ .Data.data.client_secret }}"
+          {{- end }}
+    spec:
+      serviceAccountName: auth-gateway
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        fsGroup: 1001
+      containers:
+        - name: auth-gateway
+          image: artifacts.developer.gov.bc.ca/auth-gateway/auth-gateway:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+          command:
+            - /bin/sh
+            - -c
+            - |
+              # Source Vault-injected secrets before starting the application.
+              source /vault/secrets/db
+              source /vault/secrets/jwt
+              source /vault/secrets/saml
+              source /vault/secrets/oidc
+              exec node dist/main.js
+          envFrom:
+            - configMapRef:
+                name: auth-gateway-config
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: PORT
+              value: "3000"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 3000
+              scheme: HTTP
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 3000
+              scheme: HTTP
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: app-config
+              mountPath: /app/config
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: app-config
+          configMap:
+            name: auth-gateway-config
+        - name: tmp
+          emptyDir: {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: auth-gateway
+                topologyKey: kubernetes.io/hostname

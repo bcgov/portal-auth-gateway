@@ -1,0 +1,54 @@
+# Default values for auth-sidecar.
+# Override these in a values-<appname>.yaml file for each application.
+
+# Unique identifier for the application registered with the auth gateway.
+appId: ""
+
+# Short name used for resource naming (e.g. "myss").
+appName: ""
+
+# URL of the auth gateway service.
+authGatewayUrl: "https://auth-gateway.apps.gold.devops.gov.bc.ca"
+
+# Port the backend application listens on inside the pod.
+backendPort: 8080
+
+# Port the nginx sidecar listens on.
+sidecarPort: 8443
+
+# Container image for the sidecar (nginx with auth-sidecar scripts).
+sidecarImage: "artifacts.developer.gov.bc.ca/auth-gateway/auth-sidecar:1.0.0"
+
+# Paths that require authentication.
+# nginx will issue an auth subrequest before forwarding to the backend.
+# Use prefix matching: "/Auth/" matches /Auth/Login, /Auth/Dashboard, etc.
+protectedPaths:
+  - /
+
+# Paths that bypass authentication entirely.
+# Listed here for documentation; the nginx config handles them via the
+# protected-paths logic (anything not in protectedPaths falls through to
+# the public catch-all location).
+publicPaths: []
+
+# Header injection profile to use.
+# "siteminder-compat"  — injects HTTP_SMGOV_USERGUID, HTTP_SM_UNIVERSALID, etc.
+# "minimal"            — injects HTTP_X_AUTH_USER_GUID, HTTP_X_AUTH_USERNAME
+headerProfile: "siteminder-compat"
+
+# How long (seconds) to cache a successful introspect response in nginx's
+# proxy cache before re-validating with the auth gateway.
+introspectCacheTTL: 30
+
+# Name of the Kubernetes Secret that contains the client credentials for
+# this application.  The secret must have keys "client_id" and "client_secret".
+clientCredentialsSecret: ""
+
+# Resource requests and limits for the sidecar container.
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 100m
+    memory: 128Mi
